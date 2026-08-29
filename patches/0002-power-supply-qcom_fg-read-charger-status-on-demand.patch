@@ -1,0 +1,115 @@
+From ddd240978d310dbe1025f89384d9366132073ad2 Mon Sep 17 00:00:00 2001
+From: cixia-zhao <236555262+cixia-zhao@users.noreply.github.com>
+Date: Sat, 29 Aug 2026 19:29:27 +0800
+Subject: [PATCH 2/3] power: supply: qcom_fg: read charger status on demand
+
+The fuel gauge caches the charger status only when it receives a power
+supply notification. If the charger does not emit another notification
+after its status settles, the battery keeps reporting a stale state.
+
+Read the charger status when STATUS is requested and only fall back to
+capacity and current when the charger cannot provide a useful state.
+This also avoids using an uninitialized property value when the notifier
+query fails.
+
+Signed-off-by: cixia-zhao <236555262+cixia-zhao@users.noreply.github.com>
+---
+ drivers/power/supply/qcom_fg.c | 62 +++++++++++++++-------------------
+ 1 file changed, 28 insertions(+), 34 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_fg.c b/drivers/power/supply/qcom_fg.c
+index 1282d95..7ddd9d3 100644
+--- a/drivers/power/supply/qcom_fg.c
++++ b/drivers/power/supply/qcom_fg.c
+@@ -91,7 +91,6 @@ struct qcom_fg_chip {
+ 	struct power_supply *batt_psy;
+ 	struct power_supply_battery_info *batt_info;
+ 	struct power_supply *chg_psy;
+-	int status;
+ 	struct delayed_work status_changed_work;
+ 
+ 	struct completion sram_access_granted;
+@@ -902,37 +901,36 @@ static int qcom_fg_get_property(struct power_supply *psy,
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_STATUS:
+ 		/* Get status from charger if available */
+-		if (chip->chg_psy &&
+-		    chip->status != POWER_SUPPLY_STATUS_UNKNOWN) {
+-			val->intval = chip->status;
+-			break;
+-		} else {
+-			/*
+-			 * Fall back to capacity and current-based
+-			 * status checking
+-			 */
+-			ret = chip->ops->get_capacity(chip, &temp);
+-			if (ret) {
+-				val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
+-				break;
+-			}
+-			if (temp == 100) {
+-				val->intval = POWER_SUPPLY_STATUS_FULL;
++		if (chip->chg_psy) {
++			ret = power_supply_get_property(chip->chg_psy,
++							POWER_SUPPLY_PROP_STATUS,
++							val);
++			if (!ret && val->intval != POWER_SUPPLY_STATUS_UNKNOWN)
+ 				break;
+-			}
++		}
+ 
+-			ret = chip->ops->get_current(chip, &temp);
+-			if (ret) {
+-				val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
+-				break;
+-			}
+-			if (temp < 0)
+-				val->intval = POWER_SUPPLY_STATUS_CHARGING;
+-			else if (temp > 0)
+-				val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+-			else
+-				val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
++		/* Fall back to capacity and current-based status checking */
++		ret = chip->ops->get_capacity(chip, &temp);
++		if (ret) {
++			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
++			break;
+ 		}
++		if (temp == 100) {
++			val->intval = POWER_SUPPLY_STATUS_FULL;
++			break;
++		}
++
++		ret = chip->ops->get_current(chip, &temp);
++		if (ret) {
++			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
++			break;
++		}
++		if (temp < 0)
++			val->intval = POWER_SUPPLY_STATUS_CHARGING;
++		else if (temp > 0)
++			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
++		else
++			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+ 
+ 		break;
+ 	case POWER_SUPPLY_PROP_TECHNOLOGY:
+@@ -1129,14 +1127,10 @@ static int qcom_fg_notifier_call(struct notifier_block *nb, unsigned long val,
+ 	if (psy == chip->chg_psy) {
+ 		ret = power_supply_get_property(psy, POWER_SUPPLY_PROP_STATUS,
+ 						&propval);
+-		if (ret)
+-			chip->status = POWER_SUPPLY_STATUS_UNKNOWN;
+-
+-		chip->status = propval.intval;
+ 
+ 		power_supply_changed(chip->batt_psy);
+ 
+-		if (chip->status == POWER_SUPPLY_STATUS_UNKNOWN) {
++		if (ret || propval.intval == POWER_SUPPLY_STATUS_UNKNOWN) {
+ 			/*
+ 			 * REVISIT: Find better solution or remove current-based
+ 			 * status checking once checking is properly implemented
+-- 
+2.53.0
+

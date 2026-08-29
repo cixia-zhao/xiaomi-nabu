@@ -1,0 +1,38 @@
+From 45abc962fce7a24a0ed4f105cd91ca60e25428b8 Mon Sep 17 00:00:00 2001
+From: cixia-zhao <236555262+cixia-zhao@users.noreply.github.com>
+Date: Sat, 29 Aug 2026 19:29:27 +0800
+Subject: [PATCH 3/3] power: supply: qcom_fg: fix current-based status polarity
+
+The power supply API defines positive CURRENT_NOW as charging. Commit
+1ab2f575 ("power: supply: qcom_fg: invert charging current") made the
+gen3/gen4 current follow that convention, but the fallback status check
+still treats a negative value as charging.
+
+Use positive current for CHARGING and negative current for DISCHARGING so
+STATUS agrees with CURRENT_NOW.
+
+Fixes: 1ab2f57528ff ("power: supply: qcom_fg: invert charging current")
+Signed-off-by: cixia-zhao <236555262+cixia-zhao@users.noreply.github.com>
+---
+ drivers/power/supply/qcom_fg.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_fg.c b/drivers/power/supply/qcom_fg.c
+index 7ddd9d3..79a2ed9 100644
+--- a/drivers/power/supply/qcom_fg.c
++++ b/drivers/power/supply/qcom_fg.c
+@@ -925,9 +925,9 @@ static int qcom_fg_get_property(struct power_supply *psy,
+ 			val->intval = POWER_SUPPLY_STATUS_UNKNOWN;
+ 			break;
+ 		}
+-		if (temp < 0)
++		if (temp > 0)
+ 			val->intval = POWER_SUPPLY_STATUS_CHARGING;
+-		else if (temp > 0)
++		else if (temp < 0)
+ 			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
+ 		else
+ 			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+-- 
+2.53.0
+
