@@ -1,0 +1,354 @@
+--- a/extension.js
++++ b/extension.js
+@@ -144,6 +144,10 @@
+     }
+ 
+     _toggleKeyboard(instant = false) {
++        if (!this.Keyboard) {
++            if (this.settings) this._pendingVisible = !this._pendingVisible;
++            return;
++        }
+         if (!this.Keyboard.opened) {
+             this._openKeyboard(instant);
+             this.Keyboard.openedFromButton = true;
+@@ -172,6 +176,47 @@
+         }
+     }
+ 
++    // Hold automatic opening until a stationary, single touch is released.
++    _trackTap(event, actor) {
++        const type = event.type();
++        const T = Clutter.EventType;
++        if (type === T.TOUCH_BEGIN) {
++            if (this._touch) {
++                this._touch.cancelled = true;
++                return;
++            }
++            if (!actor || this.Keyboard?.contains(actor))
++                return;
++            const [x, y] = event.get_coords();
++            this._touch = { x, y, start: GLib.get_monotonic_time(), pending: false };
++            this._blockAuto = true;
++            this._lastTapTime = 0;
++            clearTimeout(this._tapStateTimeout);
++            this._tapStateTimeout = null;
++            return;
++        }
++        const t = this._touch;
++        if (!t) return;
++        if (type !== T.TOUCH_CANCEL) {
++            const [x, y] = event.get_coords();
++            if (Math.hypot(x - t.x, y - t.y) > 14)
++                t.cancelled = true;
++        }
++        if (type === T.TOUCH_UPDATE) return;
++        this._touch = null;
++        if (type !== T.TOUCH_END || t.cancelled ||
++            GLib.get_monotonic_time() - t.start >= 350000) {
++            this._lastTapTime = 0;
++            this._lastTapWindow = null;
++            this._lastDeviceTouch = false;
++            return;
++        }
++        this._blockAuto = false;
++        this._lastDeviceTouch = true;
++        if (actor) this._onTap(actor, t.y);
++        if (t.pending) this._onPanelState(Clutter.InputPanelState.ON);
++    }
++
+     _onPanelState(state) {
+         let tapMode = this.settings.get_int("enable-tap-gesture");
+         if (this.Keyboard == null || tapMode == 0)
+@@ -191,6 +236,12 @@
+                 global.stage.key_focus = prev;
+             return;
+         }
++        if (state === Clutter.InputPanelState.ON && tapMode === 1 && this._blockAuto) {
++            if (this._touch) this._touch.pending = true;
++            return;
++        }
++        if (state === Clutter.InputPanelState.OFF && this._touch)
++            this._touch.pending = false;
+         if (enabled && tapMode == 1 && !this._lastDeviceTouch)
+             return;
+         if ((Main.inputMethod.contentHints & (Clutter.InputContentHintFlags.INHIBIT_OSK ?? 0)) != 0)
+@@ -231,6 +282,8 @@
+         if (this.tapConnect && GObject.signal_handler_is_connected(global.stage, this.tapConnect))
+             global.stage.disconnect(this.tapConnect)
+         this.tapConnect = null;
++        this._touch = null;
++        this._blockAuto = false;
+         if (this.openInterval !== null) {
+             clearInterval(this.openInterval);
+             this.openInterval = null;
+@@ -280,13 +333,14 @@
+             this._pointerDown = down;
+         }, 50);
+         this.openInterval = setInterval(() => {
+-            if (this.Keyboard != null) {
++            if (this.Keyboard?.get_parent()) {
+                 if (global.stage.key_focus != null && this.Keyboard.contains(global.stage.key_focus) && this.Keyboard.prevKeyFocus != null) {
+                     global.stage.key_focus = this.Keyboard.prevKeyFocus
+                 }
+                 this.Keyboard.get_parent().set_child_at_index(this.Keyboard, this.Keyboard.get_parent().get_n_children() - 1);
+                 this.Keyboard.set_child_at_index(this.Keyboard.box, this.Keyboard.get_n_children() - 1);
+                 this.Keyboard.updateEdgeStrip();
++                this.Keyboard._syncComposition();
+                 let imFocus = Main.inputMethod.currentFocus;
+                 let imFocused = imFocus != null && imFocus.is_focused();
+                 if (imFocused && imFocus !== this._lastImFocus && GLib.get_monotonic_time() - this._lastTapTime < 3000000 && !this._lastTapText && this._lastTapWindow !== null && this._lastTapWindow === global.display.focus_window && !Main.overview.visible)
+@@ -313,7 +367,11 @@
+                 this._lastDeviceTouch = isTouch;
+                 ac = global.stage.get_event_actor(event);
+             }
+-            if (ac != null && (type == 6 || type == 9))
++            if (isTouch && this.settings.get_int("enable-tap-gesture") === 1) {
++                if (type === Clutter.EventType.TOUCH_BEGIN && ac && this.Keyboard?.contains(ac))
++                    this._lastKbPress = GLib.get_monotonic_time();
++                this._trackTap(event, ac);
++            } else if (ac != null && (type == 6 || type == 9))
+                 this._onTap(ac, event.get_coords()[1]);
+             if (major >= 51 && ac != null && this.Keyboard != null && this.Keyboard.opened && !this.Keyboard._dragging && this.Keyboard.contains(ac)) {
+                 this._forwardingEvent = true;
+@@ -347,6 +405,10 @@
+         this.darkSchemeSettings = this.getSettings("org.gnome.desktop.interface");
+         this.inputLanguageSettings = InputSourceManager.getInputSourceManager();
+         this.gnomeKeyboardSettings = this.getSettings('org.gnome.desktop.a11y.applications');
++        // Suppress native touch auto-detection before switching back to desktop OSK.
++        this._originalLastDeviceIsTouchscreen = KeyboardUI.KeyboardManager.prototype._lastDeviceIsTouchscreen;
++        KeyboardUI.KeyboardManager.prototype._lastDeviceIsTouchscreen = () => { return false };
++
+         this.isGnomeKeyboardEnabled = this.gnomeKeyboardSettings.get_boolean('screen-keyboard-enabled');
+         this.gnomeKeyboardSettings.set_boolean('screen-keyboard-enabled', false)
+         this.isGnomeKeyboardEnabledHandler = this.gnomeKeyboardSettings.connect('changed', () => {
+@@ -373,6 +435,9 @@
+         }
+ 
+         let refresh = () => {
++            if (!this.settings) return;
++            const request = this._refreshRequest = {};
++            const current = () => this._refreshRequest === request && !!this.settings;
+             (async () => {
+                 // [insert handwriting 2]
+                 let rawCustomLayouts = this.settings.get_string("custom-layout") || "[]";
+@@ -387,10 +452,6 @@
+                         this.settings.set_string("custom-layout", JSON.stringify(this.customLayouts));
+                     }
+                 }
+-                let prevOpenState = false;
+-                if (this.Keyboard != null) {
+-                    prevOpenState = this.Keyboard.opened;
+-                }
+                 let currentMonitors = this.settings.get_string("default-monitor").split(";")
+                 let currentMonitorMap = {};
+                 let monitors = Main.layoutManager.monitors;
+@@ -534,9 +595,14 @@
+                         `${layoutId}.json`
+                     ]);
+ 
+-                    keycodes = JSON.parse(new TextDecoder().decode(await loadFile(keycodesPath)));
+-                    if (layouts == null)
+-                        layouts = JSON.parse(new TextDecoder().decode(await loadFile(this.path + '/physicalLayouts.json')));
++                    const nextKeys = JSON.parse(new TextDecoder().decode(await loadFile(keycodesPath)));
++                    const nextLayouts = layouts ?? JSON.parse(new TextDecoder().decode(
++                        await loadFile(this.path + '/physicalLayouts.json')));
++                    if (!current()) return;
++                    keycodes = nextKeys;
++                    layouts = nextLayouts;
++                    const prevOpenState = this._pendingVisible ?? this.Keyboard?.opened ?? false;
++                    this._pendingVisible = null;
+ 
+                     if (this.Keyboard) {
+                         this.Keyboard.destroy();
+@@ -581,15 +647,12 @@
+                     }
+                 };
+                 await extractKeycodes();
+-                await initializeKeyboard();
+-            })().catch(this.fail)
++                if (current()) await initializeKeyboard();
++            })().catch(error => { if (current()) this.fail(error); })
+         }
+         this.refresh = refresh;
+         refresh()
+ 
+-        this._originalLastDeviceIsTouchscreen = KeyboardUI.KeyboardManager.prototype._lastDeviceIsTouchscreen;
+-        KeyboardUI.KeyboardManager.prototype._lastDeviceIsTouchscreen = () => { return false };
+-
+         this._indicator = null;
+         this.openInterval = null;
+         if (this.settings.get_boolean("indicator-enabled")) {
+@@ -624,7 +687,11 @@
+ 
+         this.keyboardVisibilityHandler = this.openBit.connect('changed::keyboard-visible', () => {
+             const shouldBeVisible = this.openBit.get_boolean('keyboard-visible');
+-            if (shouldBeVisible !== this.Keyboard?.opened) {
++            if (!this.Keyboard) {
++                this._pendingVisible = shouldBeVisible;
++                return;
++            }
++            if (shouldBeVisible !== this.Keyboard.opened) {
+                 this._toggleKeyboard(true);
+             }
+         });
+@@ -708,12 +775,18 @@
+     }
+ 
+     disable() {
++        this._refreshRequest = null;
++        this._pendingVisible = null;
+         if (this.waitRefresh) {
+             clearTimeout(this.waitRefresh);
+             this.waitRefresh = null;
+         }
+         this.gnomeKeyboardSettings.disconnect(this.isGnomeKeyboardEnabledHandler)
+-        this.gnomeKeyboardSettings.set_boolean('screen-keyboard-enabled', this.isGnomeKeyboardEnabled);
++        // GNOME unloads user extensions on entry to unlock-dialog.
++        // Only the native keyboard should handle the unlock prompt.
++        const locking = Main.sessionMode.isLocked || Main.sessionMode.currentMode === 'unlock-dialog';
++        this.gnomeKeyboardSettings.set_boolean('screen-keyboard-enabled',
++            locking || this.isGnomeKeyboardEnabled);
+ 
+         this._quick_settings_indicator.quickSettingsItems.forEach(item => item.destroy());
+         this._quick_settings_indicator.destroy();
+@@ -911,7 +984,7 @@
+             this._oldMaybeHandleEvent = Main.keyboard.maybeHandleEvent
+             Main.keyboard.maybeHandleEvent = (e) => {
+                 let ac = global.stage.get_event_actor(e)
+-                if (this.contains(ac)) {
++                if (ac && this.contains(ac)) {
+                     ac.event(e, true);
+                     ac.event(e, false);
+                     return true;
+@@ -1225,6 +1298,9 @@
+                 })
+             }
+             this.opened = true;
++            this._syncComposition();
++            if (this.showSuggestions)
++                IBusManager.getIBusManager()._candidatePopup?._updateVisibility?.();
+             this.placeOnTop();
+             // [insert handwriting 5]
+         }
+@@ -1233,6 +1309,9 @@
+     close(instant = null) {
+         this.prevKeyFocus = null;
+         this.opened = false;
++        this._syncComposition();
++        if (this.showSuggestions && this.suggestionsVisible && this.suggestions.length)
++            IBusManager.getIBusManager()._candidatePopup?._updateVisibility?.();
+         setOskCompletion(false);
+         let monitor = Main.layoutManager.monitors[currentMonitorId] ?? Main.layoutManager.primaryMonitor;
+         let posX = [this.settings.get_int("snap-spacing-px"), ((monitor.width * .5) - ((this.width * .5))), monitor.width - this.width - this.settings.get_int("snap-spacing-px")][(this.settings.get_int("default-snap") % 3)];
+@@ -1357,9 +1436,23 @@
+         }, 0);
+     }
+ 
++    _syncComposition() {
++        if (!this._compositionLabel) return;
++        const im = Main.inputMethod;
++        // Only mirror the active preedit. Never read surrounding text.
++        const active = this.opened && this.suggestionsVisible && this.suggestions.length &&
++            im.content_purpose !== Clutter.InputContentPurpose.PASSWORD &&
++            !(im.content_hints & (Clutter.InputContentHintFlags.HIDDEN_TEXT | Clutter.InputContentHintFlags.SENSITIVE_DATA)) &&
++            im.hasPreedit?.();
++        const value = active ? (im._preeditStr ?? '') : '';
++        if (this._compositionLabel.text !== value)
++            this._compositionLabel.text = value;
++    }
++
+     renderSuggestions() {
+         if (this.suggestionBox === null)
+             return;
++        this._syncComposition();
+         this.suggestionBox.destroy_all_children();
+         const show = this.suggestionsVisible && this.suggestions.length > 0;
+         this.suggestionBox.visible = show;
+@@ -1572,13 +1665,11 @@
+         let r = 0;
+         let c;
+         const doAddKey = (keydef) => {
+-            const i = ("key" in keydef) ? keycodes[keydef.key] : ("split" in keydef) ? "split" : "empty space";
++            const source = ("key" in keydef) ? keycodes[keydef.key] : ("split" in keydef) ? "split" : "empty space";
++            // Per-button state must never modify the shared keymap during a rebuild.
++            const i = source && typeof source === 'object' ? {...source} : source;
+             if (i != null && typeof i !== 'string') {
+-                if (i.layers.default == null) {
+-                    for (var key of Object.keys(i.layers)) {
+-                        i.layers[key] = i.layers["_" + key]
+-                    }
+-                }
++                const label = String(i.layers?.default ?? i.layers?._default ?? keydef.key);
+                 let params = {
+                     x_expand: true,
+                     y_expand: true
+@@ -1589,15 +1680,11 @@
+                     iconKeys = ["left", "up", "right", "down", "backspace", "tab", "capslock", "shift", "enter", "ctrl", "super", "alt", "space", "menu"]
+                 }
+                 // [insert handwriting 8]
+-                if (iconKeys.some(j => { return i.layers.default.toLowerCase() == j })) {
+-                    params.style_class = i.layers.default.toLowerCase() + "_btn"
+-                    for (var key of Object.keys(i.layers)) {
+-                        i.layers["_" + key] = i.layers[key]
+-                        i.layers[key] = null
+-                    }
+-                } else {
+-                    params.label = i.layers.default
+-                }
++                i.iconOnly = iconKeys.includes(label.toLowerCase());
++                if (i.iconOnly)
++                    params.style_class = label.toLowerCase() + "_btn";
++                else
++                    params.label = label;
+                 i.isMod = false
+                 if ([42, 54, 29, 125, 126, 56, 100, 97, 58, 69].some(j => { return i.code == j })) {
+                     i.isMod = true;
+@@ -1788,7 +1875,7 @@
+                 settingsBtn.add_style_class_name("key")
+                 this._connectControlButton(settingsBtn, () => this.settingsOpenFunction());
+                 this.keys.push(settingsBtn)
+-                grid.attach(settingsBtn, 0, 0, 2 * topBtnWidth, 3)
++                grid.attach(settingsBtn, 0, this.showSuggestions ? 2 : 0, 2 * topBtnWidth, 3)
+             } else {
+                 mvBtnStartLeft = 0
+             }
+@@ -1802,7 +1889,7 @@
+                 this._connectControlButton(closeBtn, () => {
+                     this.extensionObject._closeKeyboard();
+                 });
+-                grid.attach(closeBtn, (rowSize - 2 * topBtnWidth), 0, 2 * topBtnWidth, 3)
++                grid.attach(closeBtn, (rowSize - 2 * topBtnWidth), this.showSuggestions ? 2 : 0, 2 * topBtnWidth, 3)
+                 this.keys.push(closeBtn)
+             } else {
+                 mvBtnEndRight = 0;
+@@ -1831,9 +1918,18 @@
+                 }
+                 this.event(event, false)
+             })
+-            this.attachSuggestionBox(moveHandle, 0.7)
+-            grid.attach(moveHandle, mvBtnStartLeft, 0, (rowSize - mvBtnStartLeft - mvBtnEndRight), 3) // [insert handwriting 11]
+-            grid.attach(new St.Widget({ x_expand: true, y_expand: true }), 0, 3, rowSize, 1)
++            if (this.showSuggestions) {
++                this._compositionLabel = new St.Label({
++                    text: '', x_expand: true, y_align: Clutter.ActorAlign.CENTER,
++                    style: 'font-size: 16px; padding-left: 8px; font-weight: bold;',
++                });
++                this._compositionLabel.clutter_text.ellipsize = Pango.EllipsizeMode.START;
++                grid.attach(this._compositionLabel, 0, 0, rowSize, 2);
++            }
++            this.attachSuggestionBox(moveHandle, 0.9)
++            grid.attach(moveHandle, mvBtnStartLeft, this.showSuggestions ? 2 : 0, (rowSize - mvBtnStartLeft - mvBtnEndRight), 3) // [insert handwriting 11]
++            if (!this.showSuggestions)
++                grid.attach(new St.Widget({ x_expand: true, y_expand: true }), 0, 3, rowSize, 1)
+         }
+ 
+         this.keys.forEach(item => {
+@@ -2128,7 +2224,7 @@
+ 
+     updateKeyLabels() {
+         this.keys.forEach(key => {
+-            if (key.char != undefined) {
++            if (key.char && !key.char.iconOnly && key.char.layers) {
+                 let layer = (this.alt ? 'alt' : '') + (this.shift ? 'shift' : '') + (this.numsL ? 'num' : '') + (this.capsL ? 'caps' : '') + (this.numsL || this.capsL ? 'lock' : '')
+                 if (layer == '') layer = 'default'
+                 key.label = key.char.layers[layer] ?? key.char.layers['default'];
